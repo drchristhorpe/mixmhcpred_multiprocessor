@@ -1,0 +1,58 @@
+[project]
+name = "mixmhcpred-multiprocessor"
+version = "0.1.0"
+description = "Run MixMHCpred over peptide parquet sets in parallel, from a CLI or a pipeline"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "The RAF Lab" }]
+urls = { Repository = "https://github.com/TheRAFLab/mixmhcpred_multiprocessor" }
+dependencies = [
+    "click>=8.1",
+    "polars>=1.20",
+    "rich>=13.0",
+]
+
+[project.optional-dependencies]
+# MixMHCpred3.0 is a Python program, so its own dependencies have to be
+# importable by the interpreter that runs it. Installing them here means one
+# environment runs both the harness and the predictor, with no second venv to
+# keep in step.
+predictor = [
+    "numpy>=1.26",
+    # MixMHCpred calls read_csv(delim_whitespace=True), removed in pandas 3.
+    "pandas>=2.0,<3",
+    "scipy>=1.11",
+]
+# Only the proteome preparation step needs these: it reads FASTA and k-merises.
+# Prediction itself reads peptide parquet, so an install that only predicts does
+# not pay for them.
+proteome = [
+    "polars-bio>=0.33.1",
+    "shared-helpers",
+]
+
+[project.scripts]
+mixmhcpred-mp = "mixmhcpred_multiprocessor.cli:cli"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.uv.sources]
+shared-helpers = { path = "../shared_helpers", editable = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mixmhcpred_multiprocessor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "mixmhcpred: needs a real MixMHCpred install; skipped unless $MIXMHCPRED is set",
+]

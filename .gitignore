@@ -1,0 +1,15 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Proteomes, peptide sets and predictions: generated, and large. The influenza
+# FASTA is a one-line curl from UniProt (see the README) and the peptide parquet
+# is one `prepare` away, so neither is worth 164 MB of history.
+data/
