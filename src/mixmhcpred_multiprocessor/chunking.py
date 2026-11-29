@@ -51,10 +51,32 @@ from mixmhcpred_multiprocessor.errors import ConfigError
 # paying for itself.
 MINIMUM_AUTOMATIC_SCORES = 50_000
 
+# The floor on an automatically sized chunk counted in peptides, which is the
+# one that binds when many alleles are asked for at once.
+#
+# The floor above assumes a startup costs a fixed number of scores. It does not:
+# a process loads a model per allele, so startup grows with the alleles asked
+# for. Measured over the 170-allele register run, one process costs about 112 s
+# at 138 alleles - 0.81 s per allele - against about 10 us per score.
+#
+# Both sides of that scale with the allele count, so it cancels, and the
+# break-even is a number of peptides alone: about 78,000 peptides per chunk for
+# scoring to equal startup, whether the run asks for one allele or two hundred.
+# 100,000 keeps startup to a little under half of a chunk and is what the
+# measurements supported - at 138 alleles, chunks of 109,000 peptides beat
+# 51,000 by 1.08x and 25,000 by 1.63x.
+#
+# This is why MINIMUM_AUTOMATIC_SCORES cannot do the job: divided by 138
+# alleles it permits chunks of 362 peptides, so it stops binding at exactly the
+# allele counts where startup has become the whole cost.
+MINIMUM_AUTOMATIC_PEPTIDES = 100_000
+
 # How many chunks each worker should get, when there is enough work to go round.
 # Four is the usual compromise: enough that a worker which draws a slow chunk,
 # or runs on an efficiency core, can be overtaken rather than deciding the
 # finishing time, and few enough that the startup overhead stays near its floor.
+# It is a ceiling, not a target: `plan_chunk_size` will use fewer when the
+# chunks would fall below the floors above.
 CHUNKS_PER_WORKER = 4
 
 
@@ -102,11 +124,18 @@ def plan_chunk_size(
             is less than 1.
 
     Note:
-        The automatic size aims for CHUNKS_PER_WORKER pieces of work per worker,
-        counting an allele batch over a chunk as one piece, and will not put
-        fewer than MINIMUM_AUTOMATIC_SCORES scores in a chunk unless the whole
-        peptide set is smaller than that - in which case it is one chunk, one
-        process, and there was never enough work to spread.
+        The automatic size aims for CHUNKS_PER_WORKER pieces of work per worker
+        and cuts that back when the pieces would fall below
+        MINIMUM_AUTOMATIC_PEPTIDES, which is where a process spends more time
+        starting up than scoring. It still gives every worker a piece while the
+        pieces clear MINIMUM_AUTOMATIC_SCORES, and drops to a single chunk when
+        the whole peptide set is smaller than that - one chunk, one process, and
+        there was never enough work to spread.
+
+        With many alleles the peptide floor is the one that binds, because
+        startup grows with the alleles a process loads while the scores floor
+        does not: at 138 alleles this returns one chunk per worker, where the
+        old sizing returned four and spent 80% of the run on startup.
     """
     if chunk_size < 0:
         raise ConfigError(f"chunk_size cannot be negative, got {chunk_size}")
@@ -119,13 +148,31 @@ def plan_chunk_size(
     if peptide_count < 1:
         return 1
 
-    # Divide the work evenly first, then raise it to the floor. Rounding up
-    # means the last chunk is the short one rather than there being an extra
-    # chunk of a handful of peptides, which would cost a whole process startup.
-    wanted_pieces = max(1, (workers * CHUNKS_PER_WORKER) // max(1, batches))
-    wanted = math.ceil(peptide_count / wanted_pieces)
-    floor = max(1, MINIMUM_AUTOMATIC_SCORES // alleles_per_chunk)
-    return max(min(peptide_count, floor), wanted)
+    # How many pieces to cut the work into, rather than how big a piece is:
+    # the startups run in parallel, one per worker, so cutting the work more
+    # finely is free up to one piece per worker and costs a whole startup per
+    # piece after that. Three things bound it.
+    #
+    # What the workers could use, which is the ceiling:
+    ceiling = max(1, (workers * CHUNKS_PER_WORKER) // max(1, batches))
+    # What the peptides can carry: past one piece per worker, each further
+    # round of pieces buys load balancing and costs a startup wave, and is
+    # only worth it while a piece still has MINIMUM_AUTOMATIC_PEPTIDES in it.
+    # This is the bound that binds when many alleles are asked for.
+    wanted = max(workers, peptide_count // MINIMUM_AUTOMATIC_PEPTIDES)
+    pieces = max(1, min(ceiling, wanted, peptide_count))
+
+    # Rounding up means the last chunk is the short one rather than there being
+    # an extra chunk of a handful of peptides, which would cost a whole startup.
+    size = max(1, math.ceil(peptide_count / pieces))
+
+    # Then the floor in scores, which is a lower bound on the size and not on
+    # the count. It does one job the peptide floor cannot: stop a set small
+    # enough for a single process fanning out over every core, where the
+    # startups would be most of the wall clock. It cannot decide how many
+    # pieces to cut, because dividing it by the allele count makes it vanish
+    # at exactly the allele counts where startup has become the whole cost.
+    return max(size, min(peptide_count, MINIMUM_AUTOMATIC_SCORES // max(1, alleles_per_chunk)))
 
 
 def write_chunk_files(

@@ -41,13 +41,36 @@ def test_a_peptide_set_smaller_than_the_floor_is_one_chunk():
     assert size == 5_000
 
 
-def test_the_floor_is_measured_in_scores_not_peptides():
-    # A chunk scored against ten alleles does ten times the work per peptide, so
-    # it needs a tenth as many peptides to outweigh the same startup.
-    one = plan_chunk_size(peptide_count=100_000, workers=10, alleles_per_chunk=1)
-    ten = plan_chunk_size(peptide_count=100_000, workers=10, alleles_per_chunk=10)
-    assert one == MINIMUM_AUTOMATIC_SCORES
-    assert ten == MINIMUM_AUTOMATIC_SCORES // 10
+def test_adding_alleles_does_not_add_startup_waves():
+    # A floor measured in scores shrinks as alleles are added, so it stops
+    # holding the chunk count down at exactly the allele counts where it
+    # matters most: a process loads a model per allele, so its startup grows
+    # with them, and a second round of chunks pays its startups one after
+    # another rather than side by side. What must not happen is the piece
+    # count rising with the allele count.
+    one = plan_chunk_size(peptide_count=1_000_000, workers=10, alleles_per_chunk=1)
+    many = plan_chunk_size(peptide_count=1_000_000, workers=10, alleles_per_chunk=138)
+
+    assert -(-1_000_000 // many) <= -(-1_000_000 // one)
+
+
+def test_many_alleles_give_one_chunk_per_worker():
+    # The register run's shape: 138 alleles over a shard of about a million
+    # peptides. Four chunks per worker spends 80% of the run on startup, which
+    # is what this sizing exists to avoid - measured at 1.63x on real shards.
+    size = plan_chunk_size(peptide_count=1_088_745, workers=10, alleles_per_chunk=138)
+    chunks = -(-1_088_745 // size)
+
+    assert chunks == 10
+
+
+def test_a_set_big_enough_still_gets_four_chunks_each():
+    # The ceiling is not abandoned: once the pieces clear the peptide floor,
+    # the extra chunks are worth their startups for the load balancing.
+    size = plan_chunk_size(peptide_count=10_000_000, workers=10, alleles_per_chunk=138)
+    chunks = -(-10_000_000 // size)
+
+    assert chunks == 10 * CHUNKS_PER_WORKER
 
 
 def test_allele_batches_already_share_the_chunks_out():
