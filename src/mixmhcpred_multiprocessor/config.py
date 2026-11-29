@@ -22,12 +22,22 @@ from mixmhcpred_multiprocessor.cores import (
     resolve_qos,
     resolve_workers,
 )
+from mixmhcpred_multiprocessor.destinations import (
+    DEFAULT_METHOD,
+    DatastoreDestination,
+    FolderDestination,
+)
 from mixmhcpred_multiprocessor.errors import ConfigError
 from mixmhcpred_multiprocessor.install import (
     MIXMHCPRED_ENVIRONMENT_VARIABLE,
     resolve_install,
 )
-from mixmhcpred_multiprocessor.modes import DEFAULT_MODE, get_preparer, resolve_source
+from mixmhcpred_multiprocessor.modes import (
+    DATASTORE_MODE,
+    DEFAULT_MODE,
+    get_preparer,
+    resolve_source,
+)
 from mixmhcpred_multiprocessor.parsing import (
     DEFAULT_STRONG_BINDER_RANK,
     DEFAULT_WEAK_BINDER_RANK,
@@ -239,6 +249,14 @@ class PredictionConfig(_ConfigFromMapping):
             slugs, mixed freely.
         lengths (tuple[int, ...] | None): the peptide lengths to predict, or
             None for every length found in the input folder.
+        datasets (tuple[str, ...] | None): the peptide sets to predict, by name,
+            or None for every one found. For the datastore mode a dataset is a
+            register shard and its name is the shard's first residue, so this is
+            how one shard at a time is run - which is how a run over a hundred
+            million peptides is kept to a bounded amount of memory, since a
+            prediction is held in full between being assembled and being
+            written. For the proteome mode it picks one peptide set out of a
+            folder holding several.
         mode (str): the kind of peptide collection.
         source (str | None): the input handler for that mode, or None for the
             mode's default.
@@ -276,16 +294,27 @@ class PredictionConfig(_ConfigFromMapping):
             strong_binder_rank, are marked 'WB'.
         raw_output_folder (Path | None): where to write MixMHCpred's own
             tab-separated table, best-allele columns and all, or None to write
-            none.
+            none. The folder layout only; the datastore keeps its own raw scores
+            as parquet, governed by `keep_raw`.
+        method (str): how the datastore names this predictor and version, e.g.
+            'mixmhcpred3.0'. Unused by the folder layout.
+        keep_raw (bool): for the datastore, whether to write the full score
+            distribution as well as the binders. The binders are a few per cent
+            of it, so this is the difference between tens of gigabytes and a
+            few. Unused by the folder layout.
         validate_alleles (bool): check the alleles against MixMHCpred's own
             allele lists, and report which are trained and which pan-allelic.
-        overwrite (bool): False skips any run whose output parquet already exists.
+        overwrite (bool): False skips any run whose output is already written.
+            What counts as written is the destination's judgement: for the
+            datastore that is every shard the run would produce, including the
+            empty ones, not just the first.
         strict (bool): True raises on the first failed run instead of carrying on.
     """
     input_folder: Path
     output_folder: Path
     alleles: tuple[str, ...]
     lengths: tuple[int, ...] | None = None
+    datasets: tuple[str, ...] | None = None
     mode: str = DEFAULT_MODE
     source: str | None = None
     mixmhcpred_path: Path | None = None
@@ -298,6 +327,8 @@ class PredictionConfig(_ConfigFromMapping):
     strong_binder_rank: float = DEFAULT_STRONG_BINDER_RANK
     weak_binder_rank: float = DEFAULT_WEAK_BINDER_RANK
     raw_output_folder: Path | None = None
+    method: str = DEFAULT_METHOD
+    keep_raw: bool = True
     validate_alleles: bool = True
     overwrite: bool = True
     strict: bool = False
@@ -307,6 +338,13 @@ class PredictionConfig(_ConfigFromMapping):
         _set(self, 'output_folder', Path(self.output_folder).expanduser())
         _set(self, 'alleles', _coerce_strings(self.alleles))
         _set(self, 'lengths', _coerce_lengths(self.lengths, required=False))
+        if self.datasets is not None:
+            _set(self, 'datasets', _coerce_strings(self.datasets))
+            if not self.datasets:
+                raise ConfigError(
+                    "datasets was given but holds no names. Leave it out to predict every "
+                    "peptide set found."
+                )
         if self.raw_output_folder is not None:
             _set(self, 'raw_output_folder', Path(self.raw_output_folder).expanduser())
 
@@ -333,6 +371,11 @@ class PredictionConfig(_ConfigFromMapping):
         # threshold problem is reported here rather than after the peptides have
         # been read. The install is the expensive one to be wrong about.
         resolve_source(self.mode, self.source)
+        # Built and thrown away, for the same reason: the datastore destination
+        # refuses a layout whose predictions path has no length segment, and a
+        # run of the size this mode is for would otherwise spend an hour
+        # predicting before finding out it has nowhere to put the results.
+        self.destination
         _set(self, '_install', resolve_install(self.mixmhcpred_path, self.python_path))
         _set(self, 'mixmhcpred_path', self._install.root)
         _set(self, 'python_path', self._install.python_path)
@@ -361,6 +404,47 @@ class PredictionConfig(_ConfigFromMapping):
     def peptide_source(self):
         """PeptideSource: the input handler this run reads its peptides with."""
         return resolve_source(self.mode, self.source)
+
+    @property
+    def destination(self):
+        """
+        PredictionDestination: where this run's predictions will be written.
+
+        Chosen by mode rather than configured separately. The datastore mode
+        exists precisely to read the shared register and write back into it, so
+        a datastore run writing a folder tree, or a proteome run writing into
+        the datastore under a dataset name the register has never heard of,
+        would both be mistakes rather than options.
+
+        Built fresh each time rather than resolved once in `__post_init__`,
+        because a destination holds an open-ended object - a Datastore - and a
+        frozen config that carried one could not be pickled or compared.
+        """
+        if self.mode == DATASTORE_MODE.name:
+            return DatastoreDestination(
+                store=self._datastore(),
+                method=self.method,
+                keep_raw=self.keep_raw,
+            )
+        return FolderDestination(
+            output_folder=self.output_folder,
+            raw_output_folder=self.raw_output_folder,
+        )
+
+    def _datastore(self):
+        # The output root, which is normally the same datastore the peptides are
+        # read from. Kept separate so that a register on a read-only or slower
+        # volume can be predicted into a writable one; the two only have to be
+        # the same for the "which peptides have no score yet" anti-join to be a
+        # single-filesystem operation.
+        try:
+            from peptide_datastore import Datastore
+        except ImportError as not_installed:
+            raise ConfigError(
+                "The datastore mode needs peptide_datastore, which is not installed. "
+                "Install this package with its 'datastore' extra."
+            ) from not_installed
+        return Datastore(self.output_folder)
 
     @property
     def thresholds(self) -> BinderThresholds:

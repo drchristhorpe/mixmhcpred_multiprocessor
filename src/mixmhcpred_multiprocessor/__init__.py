@@ -30,6 +30,22 @@ A minimal run, with MixMHCpred found through $MIXMHCPRED:
         alleles=['HLA-A*02:01'],
     )
     print(result.peptide_count, 'predictions in', f"{result.elapsed_seconds:.1f}s")
+
+The other way to run it is against the shared peptide datastore - one
+deduplicated register of every peptide in every proteome, protein and variant
+tier - whose layout `peptide_datastore` owns rather than this package. A whole
+register is run a shard at a time, because a prediction is held in memory
+between being assembled and being written:
+
+    from mixmhcpred_multiprocessor import predict_datastore, datastore_status
+
+    status = datastore_status('/path/to/new_datastore', 'inputs/alleles.csv')
+    result = predict_datastore('/path/to/new_datastore', 'inputs/alleles.csv')
+    print(f"{result.score_count:,} scores at {result.scores_per_second:,.0f}/s")
+
+Both are a function first and a command second: the CLI builds a config and
+calls exactly what a pipeline or an agent would call, so there is no path
+through the CLI that a caller cannot also take.
 """
 
 from mixmhcpred_multiprocessor.alleles import (
@@ -82,6 +98,22 @@ from mixmhcpred_multiprocessor.modes import (
     registered_modes,
     registered_sources,
 )
+from mixmhcpred_multiprocessor.datastore import (
+    DEFAULT_METHOD,
+    DatastoreResult,
+    DatastoreStatus,
+    ShardResult,
+    datastore_status,
+    load_settings,
+    predict_datastore,
+    read_allele_file,
+)
+from mixmhcpred_multiprocessor.destinations import (
+    DatastoreDestination,
+    FolderDestination,
+    PredictionDestination,
+    PredictionTargets,
+)
 from mixmhcpred_multiprocessor.parsing import (
     PREDICTION_COLUMNS,
     BinderThresholds,
@@ -125,8 +157,20 @@ def prepare(config: PrepareConfig | dict | None = None, **settings) -> PrepareRe
 __all__ = [
     'BinderThresholds',
     'ConfigError',
+    'DEFAULT_METHOD',
     'DEFAULT_MODE',
     'DEFAULT_PREPARE_LENGTHS',
+    'DatastoreDestination',
+    'DatastoreResult',
+    'DatastoreStatus',
+    'FolderDestination',
+    'PredictionDestination',
+    'PredictionTargets',
+    'ShardResult',
+    'datastore_status',
+    'load_settings',
+    'predict_datastore',
+    'read_allele_file',
     'MINIMUM_AUTOMATIC_SCORES',
     'MIXMHCPRED_ENVIRONMENT_VARIABLE',
     'MixMHCpredInstall',

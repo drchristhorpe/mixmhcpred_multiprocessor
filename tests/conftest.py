@@ -29,6 +29,12 @@ FIXTURES = Path(__file__).parent / 'fixtures'
 TRAINED_ALLELES = ('A0201', 'A0101', 'B0702', 'C0701', 'H2-Kb', 'BoLA-102301')
 PREDICTED_ALLELES = ('A0205', 'A3101', 'B1501', 'Mamu-B00801')
 
+# The register fixture's shape. Small, but two of each so that a length or
+# residue leaking between shards has somewhere to leak to - a one-shard register
+# would pass a destination that ignored the shard key entirely.
+REGISTER_LENGTHS = (9, 10)
+REGISTER_RESIDUES = ('A', 'W')
+
 
 @pytest.fixture
 def fake_install(tmp_path):
@@ -84,6 +90,48 @@ def peptide_set(tmp_path):
             folder / f"{length}mers" / 'testset.parquet'
         )
     return folder
+
+
+@pytest.fixture
+def datastore_root(tmp_path):
+    """
+    A datastore holding a small peptide register, shaped like the real one.
+
+    Two lengths by two residues rather than five by twenty, but written the way
+    the preprocessor writes it: `peptide_sequence`, `peptide_length` and
+    `first_residue` columns, sorted within the shard, and every peptide in a
+    shard starting with that shard's residue. The sorting and the residue
+    agreement are both things the source checks, so a fixture that got them
+    wrong would hide the check rather than exercise it.
+
+    Returns:
+        Path: the datastore root, holding `processed_data/peptides`.
+    """
+    root = tmp_path / 'datastore'
+    for length in REGISTER_LENGTHS:
+        for residue in REGISTER_RESIDUES:
+            peptides = sorted(_shard_peptide(residue, index, length) for index in range(30))
+            frame = pl.DataFrame({
+                'peptide_sequence': peptides,
+                'peptide_length': [length] * len(peptides),
+                'first_residue': [residue] * len(peptides),
+            }, schema={
+                'peptide_sequence': pl.String,
+                'peptide_length': pl.Int32,
+                'first_residue': pl.String,
+            })
+            shard = root / 'processed_data' / 'peptides' / str(length) / f"{residue.lower()}.parquet"
+            shard.parent.mkdir(parents=True, exist_ok=True)
+            frame.write_parquet(shard)
+    return root
+
+
+def _shard_peptide(residue: str, index: int, length: int) -> str:
+    # A distinct peptide of an exact length that genuinely starts with the
+    # shard's residue, since that is half the shard key.
+    alphabet = 'ACDEFGHIKLMNPQRSTVWY'
+    body = ''.join(alphabet[(index * 7 + offset) % len(alphabet)] for offset in range(length - 1))
+    return f"{residue}{body}"
 
 
 def _peptide(index: int, length: int) -> str:

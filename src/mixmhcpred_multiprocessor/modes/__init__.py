@@ -1,17 +1,18 @@
 """
 The registry of peptide set modes and their sources.
 
-Keyed by (mode, source). Today it holds one pair:
+Keyed by (mode, source). Today it holds two pairs:
 
-    proteome  ->  {proteome}
+    proteome   ->  {proteome}
+    datastore  ->  {datastore}
 
 An immunopeptidome or display screen mode is a new entry here plus a source
 object; an input type that is not tied to one kind of collection, such as a
 pre-processed peptide parquet set, is one source object registered under every
 mode. Neither case touches the predictor.
 
-Deliberately a dict and two lookups rather than plugin machinery: there is one
-pair to register, and the cost of the abstraction should stay proportional
+Deliberately a dict and two lookups rather than plugin machinery: there are two
+pairs to register, and the cost of the abstraction should stay proportional
 to that.
 """
 
@@ -28,11 +29,13 @@ from mixmhcpred_multiprocessor.modes.base import (
     PreparedFile,
     PrepareResult,
 )
+from mixmhcpred_multiprocessor.modes.datastore import DATASTORE_MODE
 from mixmhcpred_multiprocessor.modes.proteome import PROTEOME_MODE
 
 
 MODES: dict[str, Mode] = {
     PROTEOME_MODE.name: PROTEOME_MODE,
+    DATASTORE_MODE.name: DATASTORE_MODE,
 }
 
 DEFAULT_MODE = PROTEOME_MODE.name
@@ -143,8 +146,10 @@ def get_preparer(mode: str | Mode) -> Preparer:
 
 
 __all__ = [
+    'DATASTORE_MODE',
     'DEFAULT_MODE',
     'MODES',
+    'PROTEOME_MODE',
     'Mode',
     'PeptideFile',
     'PeptideSource',

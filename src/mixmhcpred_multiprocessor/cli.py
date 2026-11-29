@@ -35,6 +35,12 @@ from mixmhcpred_multiprocessor.config import (
     normalise_config_keys,
     read_config_file,
 )
+from mixmhcpred_multiprocessor.datastore import (
+    CONFIG_FILE,
+    DEFAULT_LENGTHS,
+    DEFAULT_METHOD,
+    LOCAL_CONFIG_FILE,
+)
 from mixmhcpred_multiprocessor.errors import MixMHCpredMultiprocessorError
 from mixmhcpred_multiprocessor.modes import DEFAULT_MODE, MODES, get_preparer, registered_modes
 from mixmhcpred_multiprocessor.predict import predict as run_prediction
@@ -182,6 +188,16 @@ def cli() -> None:
                    "('A0201') or a slug ('hla_a_02_01'). Repeat for several.")
 @click.option('--length', 'lengths', multiple=True, type=int,
               help="Peptide length to predict. Repeat for several. Default: every length found.")
+@click.option('--dataset', 'datasets', multiple=True,
+              help="Predict only this peptide set, by name. Repeat for several. For the "
+                   "datastore mode a dataset is a register shard, named for its first "
+                   "residue. Default: every one found.")
+@click.option('--method', 'method', default=PredictionConfig.method, show_default=True,
+              help="How the datastore names this predictor and version. Datastore mode only.")
+@click.option('--keep-raw/--no-keep-raw', 'keep_raw', default=PredictionConfig.keep_raw,
+              show_default=True,
+              help="Keep every score, not just the binders. About forty times the volume: "
+                   "only 2.8% of scores are binders. Datastore mode only.")
 @click.option('--mode', 'mode', default=DEFAULT_MODE, show_default=True,
               type=click.Choice(registered_modes()),
               help="The kind of peptide collection.")
@@ -297,10 +313,10 @@ def predict(context: click.Context, config_file, quiet, verbose, **_options) -> 
 
 
 PREDICT_OPTIONS = (
-    'input_folder', 'output_folder', 'alleles', 'lengths', 'mode', 'source',
+    'input_folder', 'output_folder', 'alleles', 'lengths', 'datasets', 'mode', 'source',
     'mixmhcpred_path', 'python_path', 'chunk_size', 'alleles_per_process', 'workers', 'qos',
     'peptide_column', 'strong_binder_rank', 'weak_binder_rank', 'raw_output_folder',
-    'validate_alleles', 'overwrite', 'strict',
+    'method', 'keep_raw', 'validate_alleles', 'overwrite', 'strict',
 )
 
 
@@ -404,6 +420,361 @@ def list_install_alleles(mixmhcpred_path, trained_only, search) -> None:
             'fitted' if trained else '[yellow]predicted[/yellow]',
         )
     console.print(listing)
+
+
+@cli.command('datastore')
+@click.option('--datastore-root', 'datastore_root', type=click.Path(file_okay=False),
+              help="The datastore to read the register from and write predictions into. "
+                   f"Default: datastore_root from {LOCAL_CONFIG_FILE} or {CONFIG_FILE}.")
+@click.option('--allele-file', 'allele_file', type=click.Path(dir_okay=False),
+              help="File of alleles, one per line or a CSV with an 'allele' column. "
+                   f"Default: allele_file from {CONFIG_FILE}.")
+@click.option('--allele', 'alleles', multiple=True,
+              help="Allele to predict. Repeat for several. Overrides --allele-file.")
+@click.option('--length', 'lengths', multiple=True, type=int,
+              help="Peptide length to predict. Repeat for several. "
+                   f"[default: {' '.join(str(length) for length in DEFAULT_LENGTHS)}]")
+@click.option('--residue', 'residues', multiple=True,
+              help="Only the register shards whose peptides start with this residue. "
+                   "Repeat for several. Default: all twenty.")
+@click.option('--method', 'method', default=None,
+              help=f"How the datastore names this predictor and version. [default: {DEFAULT_METHOD}]")
+@click.option('--keep-raw/--no-keep-raw', 'keep_raw', default=None,
+              help="Keep every score, not just the binders. About forty times the volume: "
+                   "only 2.8% of scores are binders.  [default: keep]")
+@click.option('--overwrite/--no-overwrite', 'overwrite', default=False, show_default=True,
+              help="--no-overwrite skips shards already written in full, which is how an "
+                   "interrupted run is resumed. --overwrite re-predicts everything, which is "
+                   "what a threshold or predictor change needs, since the datastore's "
+                   "staleness check sees data and not code.")
+@click.option('--workers', 'workers', type=WorkerCount(), default=PredictionConfig.workers,
+              show_default=True,
+              help="Concurrent MixMHCpred processes, or 'all', 'performance' or 'efficiency'.")
+@click.option('--qos', 'qos', type=click.Choice(QOS_CLAMPS), default=None,
+              help="Confine the run to the efficiency cores so it can share the machine.")
+@click.option('--mixmhcpred', 'mixmhcpred_path', type=click.Path(),
+              help="The MixMHCpred install directory. "
+                   f"Falls back to ${MIXMHCPRED_ENVIRONMENT_VARIABLE}, then PATH.")
+@click.option('--strong-binder-rank', 'strong_binder_rank', type=float, default=None,
+              help="Percentile ranks at or below this are SB.")
+@click.option('--weak-binder-rank', 'weak_binder_rank', type=float, default=None,
+              help="Percentile ranks at or below this, above strong, are WB.")
+@click.option('--keep-staging/--no-keep-staging', 'keep_staging', default=False,
+              show_default=True,
+              help="Keep the sharded intermediates after assembling the per-allele files. "
+                   "About the size of the raw output again, and rarely worth it: the raw "
+                   "files already record every score. Matters with --no-keep-raw, where "
+                   "nothing else does.")
+@click.option('--dry-run', is_flag=True, default=False,
+              help="Say what would be predicted and how much there is of it, then stop.")
+@click.option('--quiet', is_flag=True, default=False, help="No progress bar and no summary.")
+@click.option('--verbose', '-v', is_flag=True, default=False,
+              help="Report every shard as it finishes rather than only the total.")
+def datastore(
+    datastore_root, allele_file, alleles, lengths, residues, method, keep_raw,
+    overwrite, workers, qos, mixmhcpred_path, strong_binder_rank, weak_binder_rank,
+    keep_staging, dry_run, quiet, verbose,
+) -> None:
+    """
+    Predict the shared datastore's whole peptide register.
+
+    Reads the deduplicated peptide register a shard at a time and writes the
+    strong and weak binders, and optionally every score, back into the
+    datastore under the layout peptide_datastore owns.
+
+    A shard at a time because a prediction is held in memory between being
+    assembled and being written, so the register's hundred shards for thirty-two
+    alleles is three billion rows and one shard is forty-seven million. It also
+    makes the run resumable: with --no-overwrite, running it again picks up
+    whatever is not there.
+    """
+    from mixmhcpred_multiprocessor.datastore import (
+        datastore_status,
+        load_settings,
+        predict_datastore,
+        read_allele_file,
+    )
+
+    _check_output_flags(quiet, verbose)
+    console = Console(quiet=quiet)
+
+    # The two config files, then anything given on the command line. Only
+    # options actually typed override, which is why the defaults above are None.
+    settings = load_settings()
+    root = datastore_root or settings.get('datastore_root')
+    if not root:
+        raise click.UsageError(
+            f"No datastore. Give --datastore-root, or put datastore_root in "
+            f"{LOCAL_CONFIG_FILE} or {CONFIG_FILE}."
+        )
+    chosen_method = method or settings.get('method') or DEFAULT_METHOD
+    chosen_keep_raw = keep_raw if keep_raw is not None else bool(settings.get('keep_raw', True))
+    chosen_lengths = tuple(lengths) or tuple(settings.get('lengths') or DEFAULT_LENGTHS)
+
+    try:
+        if alleles:
+            allele_list = list(alleles)
+        else:
+            source_file = allele_file or settings.get('allele_file')
+            if not source_file:
+                raise click.UsageError(
+                    f"No alleles. Give --allele or --allele-file, or put allele_file in "
+                    f"{CONFIG_FILE}."
+                )
+            allele_list = read_allele_file(source_file)
+
+        extra = {
+            name: value for name, value in (
+                ('strong_binder_rank', strong_binder_rank),
+                ('weak_binder_rank', weak_binder_rank),
+                ('qos', qos),
+                ('mixmhcpred_path', mixmhcpred_path),
+            ) if value is not None
+        }
+
+        status = datastore_status(
+            root, allele_list, lengths=chosen_lengths,
+            method=chosen_method, keep_raw=chosen_keep_raw,
+        )
+    except MixMHCpredMultiprocessorError as setup_error:
+        raise click.ClickException(str(setup_error)) from setup_error
+
+    console.print(
+        f"Datastore [bold]{root}[/bold] · method [bold]{chosen_method}[/bold] · "
+        f"[bold]{len(allele_list)}[/bold] alleles · "
+        f"lengths {', '.join(str(length) for length in chosen_lengths)} · "
+        f"raw {'kept' if chosen_keep_raw else 'discarded'}"
+    )
+    console.print(
+        f"Already written: [bold]{status.present:,}[/bold] of {status.expected:,} shards "
+        f"({status.fraction:.1%})"
+    )
+
+    if dry_run:
+        console.print("[yellow]--dry-run: nothing predicted.[/yellow]")
+        return
+
+    try:
+        if quiet:
+            result = predict_datastore(
+                root, allele_list, lengths=chosen_lengths, residues=residues or None,
+                method=chosen_method, keep_raw=chosen_keep_raw, overwrite=overwrite,
+                keep_staging=keep_staging, workers=workers, **extra,
+            )
+        else:
+            with _DatastoreProgress(console, verbose) as reporter:
+                result = predict_datastore(
+                    root, allele_list, lengths=chosen_lengths, residues=residues or None,
+                    method=chosen_method, keep_raw=chosen_keep_raw, overwrite=overwrite,
+                    keep_staging=keep_staging, workers=workers,
+                    progress=reporter, on_shard=reporter.shard_done,
+                    on_assembled=reporter.allele_assembled, **extra,
+                )
+    except MixMHCpredMultiprocessorError as prediction_error:
+        raise click.ClickException(str(prediction_error)) from prediction_error
+
+    if not quiet:
+        console.print(_datastore_summary(result))
+    if result.failures:
+        raise click.ClickException(
+            f"{len(result.failures)} allele-by-shard predictions failed"
+        )
+
+
+@cli.command('datastore-status')
+@click.option('--datastore-root', 'datastore_root', type=click.Path(file_okay=False),
+              help=f"The datastore. Default: datastore_root from {LOCAL_CONFIG_FILE}.")
+@click.option('--allele-file', 'allele_file', type=click.Path(dir_okay=False),
+              help=f"File of alleles. Default: allele_file from {CONFIG_FILE}.")
+@click.option('--allele', 'alleles', multiple=True, help="Allele to account for.")
+@click.option('--length', 'lengths', multiple=True, type=int, help="Length to account for.")
+@click.option('--method', 'method', default=None, help=f"[default: {DEFAULT_METHOD}]")
+@click.option('--keep-raw/--no-keep-raw', 'keep_raw', default=None,
+              help="Whether raw score shards count towards complete.  [default: keep]")
+@click.option('--show-missing', is_flag=True, default=False,
+              help="List the missing shard paths rather than only counting them.")
+def datastore_status_command(
+    datastore_root, allele_file, alleles, lengths, method, keep_raw, show_missing,
+) -> None:
+    """
+    Report what the datastore holds for a method, and what is missing.
+
+    Asked of the datastore rather than remembered, so it stays true after an
+    interruption, after the register grows, and when two runs have contributed.
+    """
+    from mixmhcpred_multiprocessor.datastore import (
+        datastore_status,
+        load_settings,
+        read_allele_file,
+    )
+
+    console = Console()
+    settings = load_settings()
+    root = datastore_root or settings.get('datastore_root')
+    if not root:
+        raise click.UsageError(f"No datastore. Give --datastore-root or set it in {CONFIG_FILE}.")
+
+    try:
+        if alleles:
+            allele_list = list(alleles)
+        else:
+            source_file = allele_file or settings.get('allele_file')
+            if not source_file:
+                raise click.UsageError("No alleles. Give --allele or --allele-file.")
+            allele_list = read_allele_file(source_file)
+        status = datastore_status(
+            root, allele_list,
+            lengths=tuple(lengths) or tuple(settings.get('lengths') or DEFAULT_LENGTHS),
+            method=method or settings.get('method') or DEFAULT_METHOD,
+            keep_raw=keep_raw if keep_raw is not None else bool(settings.get('keep_raw', True)),
+        )
+    except MixMHCpredMultiprocessorError as status_error:
+        raise click.ClickException(str(status_error)) from status_error
+
+    table = Table(title=f"{status.method} in {root}", title_justify='left')
+    table.add_column('alleles', justify='right')
+    table.add_column('lengths')
+    table.add_column('shards present', justify='right')
+    table.add_column('expected', justify='right')
+    table.add_column('complete', justify='right')
+    table.add_row(
+        str(len(status.alleles)),
+        ', '.join(str(length) for length in status.lengths),
+        f"{status.present:,}",
+        f"{status.expected:,}",
+        '[green]yes[/green]' if status.complete else f"{status.fraction:.1%}",
+    )
+    console.print(table)
+    if show_missing and status.missing:
+        console.print(f"[yellow]{len(status.missing):,} missing:[/yellow]")
+        for path in status.missing:
+            console.print(f"  {path}")
+
+
+class _DatastoreProgress:
+    """
+    One bar for the whole datastore run, not one per shard.
+
+    A hundred shards by thirty-two alleles is three thousand two hundred runs,
+    and a bar each would be a wall of bars rather than a progress report. So
+    every run reported by `predict` funnels into one scores bar, with a second
+    bar counting shards, and the per-shard detail is behind --verbose.
+    """
+
+    def __init__(self, console: Console, verbose: bool) -> None:
+        self.console = console
+        self.verbose = verbose
+        self.progress = Progress(
+            SpinnerColumn(),
+            TextColumn('[progress.description]{task.description}'),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=console,
+        )
+        self.shards = None
+        self.scores = None
+        self.failures = 0
+
+    def __enter__(self):
+        self.progress.__enter__()
+        self.shards = self.progress.add_task('shards', total=None)
+        self.scores = self.progress.add_task('scores', total=None)
+        return self
+
+    def __exit__(self, *exception):
+        return self.progress.__exit__(*exception)
+
+    # -- the ProgressReporter protocol, funnelled into one task ------------
+
+    def add_run(self, label: str, total: int) -> object:
+        # The grand total is not known until the register has been walked, and
+        # walking it is the run. So the scores bar grows its own total as each
+        # shard's work is registered, which still reads as progress because the
+        # shards bar says how much of the register is accounted for.
+        task = self.progress.tasks[self.scores]
+        self.progress.update(self.scores, total=(task.total or 0) + total)
+        return self.scores
+
+    def advance(self, handle: object, amount: int = 1) -> None:
+        self.progress.advance(self.scores, amount)
+
+    def fail(self, handle: object, message: str) -> None:
+        self.failures += 1
+        self.console.print(f"[red]failed:[/red] {message}")
+
+    # -- the per-shard callback -------------------------------------------
+
+    def shard_done(self, shard) -> None:
+        """
+        Advance the shard bar, and report the shard if asked to.
+
+        Args:
+            shard (ShardResult): the shard that has just finished.
+
+        Returns:
+            None
+        """
+        self.progress.advance(self.shards, 1)
+        if not self.verbose:
+            return
+        if shard.skipped:
+            self.console.print(
+                f"  {shard.length}mer {shard.residue}: [yellow]already written[/yellow]"
+            )
+            return
+        strong = sum(run.strong_binders for run in shard.result.runs)
+        weak = sum(run.weak_binders for run in shard.result.runs)
+        self.console.print(
+            f"  {shard.length}mer {shard.residue}: {shard.score_count:,} scores "
+            f"in {shard.result.elapsed_seconds:.1f}s · SB {strong:,} · WB {weak:,}"
+        )
+
+    def allele_assembled(self, allele_slug, written) -> None:
+        """
+        Report an allele's delivered files as they are written.
+
+        Args:
+            allele_slug (str): the allele just assembled.
+            written (list[Path]): the files written for it.
+
+        Returns:
+            None
+        """
+        if self.verbose:
+            self.console.print(f"  assembled {allele_slug}: {len(written)} files")
+
+
+def _datastore_summary(result) -> Table:
+    predicted = [shard for shard in result.shards if not shard.skipped]
+    skipped = len(result.shards) - len(predicted)
+    summary = Table(
+        title=f"MixMHCpred finished the datastore in {result.elapsed_seconds / 60:.1f} min"
+    )
+    summary.add_column('shards', justify='right')
+    summary.add_column('scores', justify='right')
+    summary.add_column('scores/s', justify='right')
+    summary.add_column('SB', justify='right')
+    summary.add_column('WB', justify='right')
+    summary.add_column('failed', justify='right')
+    summary.add_row(
+        f"{len(predicted):,}" + (f" (+{skipped:,} skipped)" if skipped else ''),
+        f"{result.score_count:,}",
+        f"{result.scores_per_second:,.0f}",
+        f"{result.strong_binders:,}",
+        f"{result.weak_binders:,}",
+        '[red]' + f"{len(result.failures):,}" + '[/red]' if result.failures else '0',
+    )
+    binder_share = (
+        (result.strong_binders + result.weak_binders) / result.score_count
+        if result.score_count else 0.0
+    )
+    summary.caption = (
+        f"{binder_share:.2%} of scores are binders · method {result.method} · "
+        f"{len(result.alleles)} alleles"
+    )
+    summary.caption_justify = 'left'
+    return summary
 
 
 def _check_output_flags(quiet: bool, verbose: bool) -> None:

@@ -21,7 +21,6 @@ using more than one core well, and MixMHCpred's cost profile decides how.
     about a third of the speed of the performance cores.
 """
 
-import os
 import tempfile
 import time
 from collections import defaultdict
@@ -34,8 +33,13 @@ import polars as pl
 from mixmhcpred_multiprocessor.alleles import ResolvedAllele, resolve_alleles
 from mixmhcpred_multiprocessor.chunking import PeptideChunk, plan_chunk_size, write_chunk_files
 from mixmhcpred_multiprocessor.config import PredictionConfig, normalise_config_keys
+from mixmhcpred_multiprocessor.destinations.base import (
+    PredictionDestination,
+    PredictionTargets,
+)
 from mixmhcpred_multiprocessor.errors import (
     MixMHCpredMultiprocessorError,
+    PeptideInputError,
     PredictionFailedError,
 )
 from mixmhcpred_multiprocessor.modes.base import PeptideFile
@@ -43,7 +47,6 @@ from mixmhcpred_multiprocessor.parsing import (
     build_predictions_frame,
     merge_allele_frames,
     split_table_by_allele,
-    write_raw_predictions,
 )
 from mixmhcpred_multiprocessor.progress import (
     GuardedProgressReporter,
@@ -71,9 +74,18 @@ class RunResult:
         mixmhcpred_name (str): the name MixMHCpred was given, e.g. 'A0201'.
         trained (bool): True if MixMHCpred had a fitted motif for the allele,
             False if the motif was predicted pan-allelically from sequence.
-        dataset (str): the peptide set's name, from the input file name.
-        parquet_path (Path): where the predictions were written, or would have been.
-        raw_path (Path | None): MixMHCpred's own table, if it was kept.
+        dataset (str): the peptide set's name, from the input file name. For a
+            datastore register shard that is the shard's first residue.
+        parquet_path (Path): the main prediction file, written or intended. With
+            a destination that writes several - the datastore writes a strong
+            and a weak binder shard - this is the one to look for first, and
+            `output_paths` has all of them.
+        raw_path (Path | None): the full raw output, if it was kept. MixMHCpred's
+            own table for the folder layout, the full score distribution as
+            parquet for the datastore.
+        output_paths (tuple[Path, ...]): every file this run writes, including
+            parquet_path. What a failed run removes, and what "already done"
+            is judged on.
         peptide_count (int): how many peptides were predicted.
         chunk_count (int): how many MixMHCpred processes it took.
         strong_binders (int): predictions whose derived bind_level is SB.
@@ -92,6 +104,7 @@ class RunResult:
     mixmhcpred_name: str = ''
     trained: bool = True
     raw_path: Path | None = None
+    output_paths: tuple[Path, ...] = ()
     peptide_count: int = 0
     chunk_count: int = 0
     strong_binders: int = 0
@@ -183,8 +196,7 @@ class _PlannedRun:
     """One allele-by-length prediction, and everything needed to carry it out."""
     peptide_file: PeptideFile
     allele: ResolvedAllele
-    parquet_path: Path
-    raw_path: Path | None
+    targets: PredictionTargets
 
     @property
     def key(self) -> tuple[int, str, str]:
@@ -240,7 +252,8 @@ def predict(
         ConfigError: if the settings are unusable.
         MixMHCpredNotFoundError: if no complete MixMHCpred install was found.
         UnknownAlleleError: if an allele cannot be resolved.
-        PeptideInputError: if the peptide input is missing or malformed.
+        PeptideInputError: if the peptide input is missing or malformed, or a
+            requested dataset is not there.
         PredictionFailedError: if a run failed and strict is set.
     """
     config = _as_config(config, settings)
@@ -252,9 +265,11 @@ def predict(
         config.alleles, config.install.lib_folder, config.validate_alleles
     )
     source = config.peptide_source
+    destination = config.destination
     peptide_files = source.discover(config.input_folder, config.lengths)
+    peptide_files = _select_datasets(peptide_files, config.datasets)
 
-    planned, results = _plan_runs(config, peptide_files, alleles)
+    planned, results = _plan_runs(config, destination, peptide_files, alleles)
     if not planned:
         return PredictionResult(runs=_ordered_results(results, peptide_files, alleles))
 
@@ -268,7 +283,7 @@ def predict(
             config, source, planned, working_folder / 'chunks'
         )
         results.update(_run_predictions(
-            config, planned, chunks_by_file, working_folder / 'tables', reporter,
+            config, destination, planned, chunks_by_file, working_folder / 'tables', reporter,
         ))
     elapsed = time.perf_counter() - started
 
@@ -283,6 +298,29 @@ def predict(
             + '; '.join(f"{run.label}: {run.error}" for run in result.failures)
         )
     return result
+
+
+def _select_datasets(
+    peptide_files: list[PeptideFile],
+    datasets: tuple[str, ...] | None,
+) -> list[PeptideFile]:
+    # Applied after discovery rather than inside a source, because every source
+    # names its peptide sets and none of them should have to learn to filter.
+    if datasets is None:
+        return peptide_files
+    wanted = set(datasets)
+    selected = [each for each in peptide_files if each.dataset in wanted]
+    # A requested dataset that is not there is an error, not a silent skip, for
+    # the same reason a requested length is: a run that predicts nothing and
+    # reports success is the hardest kind of failure to notice, and the obvious
+    # way to reach it is a typo in a shard name.
+    missing = sorted(wanted - {each.dataset for each in peptide_files})
+    if missing:
+        available = ', '.join(sorted({each.dataset for each in peptide_files}))
+        raise PeptideInputError(
+            f"No peptide set named {', '.join(missing)}. Found: {available}"
+        )
+    return selected
 
 
 def _as_config(config, settings: dict) -> PredictionConfig:
@@ -304,6 +342,7 @@ def _as_config(config, settings: dict) -> PredictionConfig:
 
 def _plan_runs(
     config: PredictionConfig,
+    destination: PredictionDestination,
     peptide_files: list[PeptideFile],
     alleles: list[ResolvedAllele],
 ) -> tuple[list[_PlannedJob], dict[tuple, RunResult]]:
@@ -316,17 +355,10 @@ def _plan_runs(
     skipped: dict[tuple, RunResult] = {}
     for peptide_file in peptide_files:
         for allele in alleles:
-            parquet_path = (
-                config.output_folder / allele.slug
-                / f"{peptide_file.length}mers" / f"{peptide_file.dataset}.parquet"
-            )
-            raw_path = None
-            if config.raw_output_folder is not None:
-                raw_path = config.raw_output_folder / (
-                    f"{peptide_file.dataset}__{peptide_file.length}mers_{allele.slug}.tsv"
-                )
-            run = _PlannedRun(peptide_file, allele, parquet_path, raw_path)
-            if not config.overwrite and parquet_path.exists():
+            # The destination owns the layout, so it owns both where the files
+            # go and whether they are already all there.
+            run = _PlannedRun(peptide_file, allele, destination.targets(peptide_file, allele))
+            if not config.overwrite and destination.is_complete(run.targets):
                 skipped[run.key] = _run_result(
                     run, peptide_count=0, chunk_count=0, error=None, skipped=True,
                 )
@@ -392,6 +424,7 @@ def _chunk_peptide_files(
 
 def _run_predictions(
     config: PredictionConfig,
+    destination: PredictionDestination,
     jobs: list[_PlannedJob],
     chunks_by_file: dict[Path, list[PeptideChunk]],
     table_folder: Path,
@@ -483,6 +516,7 @@ def _run_predictions(
                 results[run_key] = _finalise_run(
                     runs_by_key[run_key],
                     frames_by_run.pop(run_key, {}),
+                    destination=destination,
                     chunk_count=len(chunks_by_file[runs_by_key[run_key].peptide_file.path]),
                     thresholds=config.thresholds,
                     error=failures.get(run_key),
@@ -557,6 +591,7 @@ def _describe(error: Exception) -> str:
 def _finalise_run(
     run: _PlannedRun,
     frames_by_chunk: dict[int, pl.DataFrame],
+    destination: PredictionDestination,
     chunk_count: int,
     thresholds,
     error: str | None,
@@ -577,14 +612,12 @@ def _finalise_run(
         merged = merge_allele_frames(
             [frames_by_chunk[chunk_index] for chunk_index in sorted(frames_by_chunk)]
         )
-        if run.raw_path is not None:
-            run.raw_path.parent.mkdir(parents=True, exist_ok=True)
-            write_raw_predictions(merged, run.raw_path)
-
         predictions = build_predictions_frame(
             merged, run.allele.mixmhcpred_name, run.allele.slug, thresholds,
         )
-        _write_parquet(predictions, run.parquet_path)
+        # The destination decides the layout, the file count and the write
+        # mechanism, and reports back what it actually wrote.
+        written = destination.write(run.peptide_file, run.allele, predictions, merged)
     except Exception as writing_error:
         # Broad, because assembling and writing go through polars, which raises
         # its own exceptions. Letting one of those out would lose every other
@@ -604,38 +637,25 @@ def _finalise_run(
         error=None,
         strong_binders=binder_counts.get('SB', 0),
         weak_binders=binder_counts.get('WB', 0),
-        wrote_raw=run.raw_path is not None,
+        written=written,
         warnings=warnings,
     )
 
 
-def _write_parquet(predictions: pl.DataFrame, parquet_path: Path) -> None:
-    # Written beside the target and moved into place, because os.replace is
-    # atomic within a filesystem: an interrupted run leaves either the previous
-    # file or none, never a half written one that reads as a short peptide set.
-    parquet_path.parent.mkdir(parents=True, exist_ok=True)
-    # Named for this process, so that two runs writing the same output at once
-    # cannot publish or delete each other's half-written file.
-    partial_path = parquet_path.with_name(f"{parquet_path.name}.{os.getpid()}.partial")
-    try:
-        predictions.write_parquet(partial_path)
-        os.replace(partial_path, parquet_path)
-    finally:
-        partial_path.unlink(missing_ok=True)
-
-
 def _clear_stale_output(run: _PlannedRun) -> None:
-    # A failed run must not leave the previous run's parquet sitting at the path
-    # it was asked to replace. It no longer corresponds to anything: the peptide
-    # set may have changed underneath it, and the documented positional join
+    # A failed run must not leave the previous run's output sitting at the paths
+    # it was asked to replace. They no longer correspond to anything: the peptide
+    # set may have changed underneath them, and the documented positional join
     # would then be silently wrong. Worse, a retry with overwrite off would skip
-    # the path as though it held this run's results.
-    # Best effort: a read-only output tree, or a directory sitting where the
+    # the paths as though they held this run's results.
+    # Every path the destination planned, not just the first: a destination that
+    # writes a file per binding category could otherwise leave one category of a
+    # failed run behind, which is the worst of both - present enough to be read,
+    # and not present enough to be complete.
+    # Best effort: a read-only output tree, or a directory sitting where a
     # parquet should go, must not turn one run's failure into the loss of every
     # other run's results on the way out.
-    for path in (run.parquet_path, run.raw_path):
-        if path is None:
-            continue
+    for path in run.targets.outputs:
         try:
             path.unlink(missing_ok=True)
         except OSError:
@@ -649,10 +669,13 @@ def _run_result(
     error: str | None,
     strong_binders: int = 0,
     weak_binders: int = 0,
-    wrote_raw: bool = False,
+    written: PredictionTargets | None = None,
     warnings: list[str] | None = None,
     skipped: bool = False,
 ) -> RunResult:
+    # What was written if the run wrote anything, what was planned otherwise, so
+    # that a failed or skipped run still reports the paths it concerns.
+    targets = written or run.targets
     return RunResult(
         skipped=skipped,
         length=run.peptide_file.length,
@@ -661,8 +684,9 @@ def _run_result(
         mixmhcpred_name=run.allele.mixmhcpred_name,
         trained=run.allele.trained,
         dataset=run.peptide_file.dataset,
-        parquet_path=run.parquet_path,
-        raw_path=run.raw_path if wrote_raw else None,
+        parquet_path=targets.primary,
+        raw_path=targets.raw if written is not None else None,
+        output_paths=tuple(targets.outputs),
         peptide_count=peptide_count,
         chunk_count=chunk_count,
         strong_binders=strong_binders,

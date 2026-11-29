@@ -13,3 +13,9 @@ wheels/
 # FASTA is a one-line curl from UniProt (see the README) and the peptide parquet
 # is one `prepare` away, so neither is worth 164 MB of history.
 data/
+
+# config.json is committed and shared; local_config.json overrides it one key at
+# a time and is not, because the datastore root is a property of the machine.
+# Pointing a shared file at someone else's external volume would send another
+# machine's run somewhere that does not exist, or worse, somewhere that does.
+local_config.json

@@ -1,0 +1,7 @@
+{
+    "datastore_root": "../new_datastore",
+    "method": "mixmhcpred3.0",
+    "allele_file": "inputs/alleles.csv",
+    "lengths": [8, 9, 10, 11, 12],
+    "keep_raw": true
+}

@@ -7,7 +7,7 @@ requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "The RAF Lab" }]
-urls = { Repository = "https://github.com/TheRAFLab/mixmhcpred_multiprocessor" }
+urls = { Repository = "https://github.com/drchristhorpe/mixmhcpred_multiprocessor" }
 dependencies = [
     "click>=8.1",
     "polars>=1.20",
@@ -32,6 +32,14 @@ proteome = [
     "polars-bio>=0.33.1",
     "shared-helpers",
 ]
+# The datastore mode: reading the shared peptide register and writing
+# predictions back into it. peptide_datastore owns the layout - paths, shard key
+# and allele slugs - and the preprocessor that writes the register imports the
+# same package, so neither side can drift from the other's idea of where things
+# live. It depends on nothing but polars, which this package already has.
+datastore = [
+    "peptide-datastore",
+]
 
 [project.scripts]
 mixmhcpred-mp = "mixmhcpred_multiprocessor.cli:cli"
@@ -43,6 +51,10 @@ dev = [
 
 [tool.uv.sources]
 shared-helpers = { path = "../shared_helpers", editable = true }
+# Editable while the layout and this package move together. Swap for a git+ URL
+# pinned to a tag once the layout is relied on, so a push to main cannot move a
+# path underneath a running prediction job.
+peptide-datastore = { path = "../peptide_datastore", editable = true }
 
 [build-system]
 requires = ["hatchling"]

@@ -139,6 +139,103 @@ def test_prepare_builds_a_peptide_set(runner, tmp_path):
     assert (tmp_path / 'peptides' / '10mers' / 'proteome.parquet').is_file()
 
 
+class TestDatastoreCommands:
+    """
+    The datastore commands.
+
+    These read their datastore root from config.json and local_config.json when
+    it is not given, so the tests run in an isolated working directory - a
+    config file in the repo must not be able to point a test at the real
+    datastore.
+    """
+
+    @pytest.fixture
+    def arguments(self, fake_install, predictor_python, datastore_root):
+        return [
+            '--datastore-root', str(datastore_root),
+            '--mixmhcpred', str(fake_install),
+            '--allele', 'HLA-A*02:01',
+            '--length', '9',
+        ]
+
+    def test_a_dry_run_says_what_it_would_do_and_writes_nothing(
+        self, runner, arguments, datastore_root,
+    ):
+        result = runner.invoke(cli, ['datastore', *arguments, '--dry-run'])
+
+        assert result.exit_code == 0, result.output
+        assert 'nothing predicted' in result.output
+        assert not (datastore_root / 'processed_data' / 'predictions').exists()
+
+    def test_the_run_writes_the_binder_and_raw_files(self, runner, arguments, datastore_root):
+        result = runner.invoke(cli, ['datastore', *arguments])
+
+        assert result.exit_code == 0, result.output
+        assert (
+            datastore_root / 'processed_data' / 'predictions' / 'mixmhcpred3.0'
+            / 'hla_a_02_01__sb.parquet'
+        ).is_file()
+        assert (
+            datastore_root / 'raw' / 'predictions' / 'mixmhcpred3.0'
+            / 'hla_a_02_01' / '9mer.parquet'
+        ).is_file()
+
+    def test_verbose_reports_each_shard(self, runner, arguments):
+        result = runner.invoke(cli, ['datastore', *arguments, '-v'])
+
+        assert result.exit_code == 0, result.output
+        assert '9mer W' in result.output
+
+    def test_quiet_says_nothing(self, runner, arguments):
+        result = runner.invoke(cli, ['datastore', *arguments, '--quiet'])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.strip() == ''
+
+    def test_no_alleles_anywhere_is_a_usage_error(
+        self, runner, fake_install, datastore_root, tmp_path, monkeypatch,
+    ):
+        # Run from a directory with no config.json, so nothing can supply them.
+        monkeypatch.chdir(tmp_path)
+        result = runner.invoke(cli, [
+            'datastore', '--datastore-root', str(datastore_root),
+            '--mixmhcpred', str(fake_install),
+        ])
+
+        assert result.exit_code != 0
+        assert 'No alleles' in result.output
+
+    def test_no_datastore_anywhere_is_a_usage_error(self, runner, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        result = runner.invoke(cli, ['datastore', '--allele', 'HLA-A*02:01'])
+
+        assert result.exit_code != 0
+        assert 'No datastore' in result.output
+
+    def test_status_reports_complete_after_a_run(
+        self, runner, arguments, datastore_root, fake_install,
+    ):
+        runner.invoke(cli, ['datastore', *arguments])
+        result = runner.invoke(cli, [
+            'datastore-status', '--datastore-root', str(datastore_root),
+            '--allele', 'HLA-A*02:01', '--length', '9',
+        ])
+
+        assert result.exit_code == 0, result.output
+        assert 'yes' in result.output
+
+    def test_status_can_list_the_missing_files(self, runner, datastore_root):
+        result = runner.invoke(cli, [
+            'datastore-status', '--datastore-root', str(datastore_root),
+            '--allele', 'HLA-A*02:01', '--length', '9', '--show-missing',
+        ])
+
+        assert result.exit_code == 0, result.output
+        assert 'missing' in result.output
+        assert 'hla_a_02_01__sb.parquet' in result.output
+        assert '9mer.parquet' in result.output
+
+
 def test_alleles_lists_the_install(runner, fake_install):
     result = runner.invoke(cli, ['alleles', '--mixmhcpred', str(fake_install)])
     assert result.exit_code == 0, result.output
