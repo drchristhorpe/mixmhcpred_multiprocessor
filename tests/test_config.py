@@ -166,3 +166,52 @@ def test_prepare_refuses_a_missing_input(tmp_path):
         PrepareConfig.from_dict({
             'input_path': tmp_path / 'nothing.fasta', 'output_folder': tmp_path,
         })
+
+
+class TestChunkRoot:
+    """
+    Where the run's intermediate chunks and tables are written.
+
+    MixMHCpred's tables carry two columns per allele, so at a hundred-odd
+    alleles they are gigabytes per shard. $TMPDIR on macOS is the boot disk,
+    which is rarely the disk a large run was planned around, and MixMHCpred's
+    `main.py` exits 0 when it fails - so filling that disk shows up as bad data
+    rather than as an error.
+    """
+
+    def test_it_defaults_to_the_output_folder(self, base):
+        config = PredictionConfig.from_dict(base)
+
+        assert config.chunk_root == config.output_folder
+
+    def test_it_is_not_the_system_temp_folder(self, base, monkeypatch, tmp_path):
+        # The regression this guards: `TemporaryDirectory` with no `dir=` lands
+        # wherever $TMPDIR points, however big the job and whatever volume the
+        # output was placed on.
+        sentinel = tmp_path / 'system_temp'
+        sentinel.mkdir()
+        monkeypatch.setenv('TMPDIR', str(sentinel))
+
+        config = PredictionConfig.from_dict(base)
+
+        assert sentinel not in config.chunk_root.parents
+        assert config.chunk_root != sentinel
+
+    def test_an_explicit_working_root_is_honoured(self, base, tmp_path):
+        elsewhere = tmp_path / 'scratch_volume'
+        config = PredictionConfig.from_dict({**base, 'working_root': elsewhere})
+
+        assert config.chunk_root == elsewhere
+
+    def test_the_folder_is_made_if_it_is_missing(self, base, tmp_path):
+        # Asked for before any output has been written, so it cannot rely on
+        # the output folder already being there.
+        elsewhere = tmp_path / 'not_yet' / 'scratch'
+        config = PredictionConfig.from_dict({**base, 'working_root': elsewhere})
+
+        assert config.chunk_root.is_dir()
+
+    def test_a_user_path_is_expanded(self, base):
+        config = PredictionConfig.from_dict({**base, 'working_root': '~/scratch'})
+
+        assert '~' not in str(config.working_root)

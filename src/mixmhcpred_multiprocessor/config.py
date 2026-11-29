@@ -296,6 +296,14 @@ class PredictionConfig(_ConfigFromMapping):
             tab-separated table, best-allele columns and all, or None to write
             none. The folder layout only; the datastore keeps its own raw scores
             as parquet, governed by `keep_raw`.
+        working_root (Path | None): where the per-run chunk and table folder is
+            made, or None for the output folder. The default puts it on the same
+            volume as the output rather than wherever $TMPDIR points, which on
+            macOS is the boot disk. MixMHCpred's intermediate tables carry two
+            columns per allele, so this churn scales with the allele count - at
+            138 alleles it is about 2 GB per shard - and a job writing hundreds
+            of gigabytes to an external volume should not spend that on the
+            system disk.
         method (str): how the datastore names this predictor and version, e.g.
             'mixmhcpred3.0'. Unused by the folder layout.
         keep_raw (bool): for the datastore, whether to write the full score
@@ -327,6 +335,7 @@ class PredictionConfig(_ConfigFromMapping):
     strong_binder_rank: float = DEFAULT_STRONG_BINDER_RANK
     weak_binder_rank: float = DEFAULT_WEAK_BINDER_RANK
     raw_output_folder: Path | None = None
+    working_root: Path | None = None
     method: str = DEFAULT_METHOD
     keep_raw: bool = True
     validate_alleles: bool = True
@@ -347,6 +356,8 @@ class PredictionConfig(_ConfigFromMapping):
                 )
         if self.raw_output_folder is not None:
             _set(self, 'raw_output_folder', Path(self.raw_output_folder).expanduser())
+        if self.working_root is not None:
+            _set(self, 'working_root', Path(self.working_root).expanduser())
 
         if not self.input_folder.is_dir():
             raise ConfigError(f"No input folder at {self.input_folder}")
@@ -450,6 +461,25 @@ class PredictionConfig(_ConfigFromMapping):
     def thresholds(self) -> BinderThresholds:
         """BinderThresholds: the rank cutoffs `bind_level` is derived from."""
         return self._thresholds
+
+    @property
+    def chunk_root(self) -> Path:
+        """
+        Path: the folder the per-run chunk and table directory is made inside.
+
+        `working_root` when it is set, and the output folder otherwise. Not
+        $TMPDIR, which on macOS is on the boot disk: a run writing hundreds of
+        gigabytes to an external volume would otherwise churn gigabytes per
+        shard on the system disk, and MixMHCpred's `main.py` exits 0 when it
+        fails, so running that disk out of space would show up as bad data
+        rather than as an error.
+
+        Created if it is missing, because the chunk directory is made inside it
+        before any output has been written.
+        """
+        root = self.working_root or self.output_folder
+        root.mkdir(parents=True, exist_ok=True)
+        return root
 
     @property
     def source_name(self) -> str:

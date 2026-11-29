@@ -245,6 +245,11 @@ def cli() -> None:
               help="%Rank at or below which bind_level is WB.")
 @click.option('--raw-output-folder', 'raw_output_folder', type=click.Path(file_okay=False),
               help="Also write MixMHCpred's own tab-separated table here. Off by default.")
+@click.option('--working-root', 'working_root', type=click.Path(file_okay=False),
+              help="Where to make the run's chunk and table folder. Default: the output "
+                   "volume, not $TMPDIR, which on macOS is the boot disk. MixMHCpred's "
+                   "tables are two columns per allele, so this is gigabytes per shard at "
+                   "a hundred-odd alleles.")
 @click.option('--validate-alleles/--no-validate-alleles', 'validate_alleles', default=True,
               show_default=True,
               help="Check the alleles against MixMHCpred's own allele lists first, and "
@@ -316,7 +321,7 @@ PREDICT_OPTIONS = (
     'input_folder', 'output_folder', 'alleles', 'lengths', 'datasets', 'mode', 'source',
     'mixmhcpred_path', 'python_path', 'chunk_size', 'alleles_per_process', 'workers', 'qos',
     'peptide_column', 'strong_binder_rank', 'weak_binder_rank', 'raw_output_folder',
-    'method', 'keep_raw', 'validate_alleles', 'overwrite', 'strict',
+    'working_root', 'method', 'keep_raw', 'validate_alleles', 'overwrite', 'strict',
 )
 
 

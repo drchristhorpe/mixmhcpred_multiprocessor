@@ -10,6 +10,8 @@ left" is asked of the datastore and not remembered, so an interrupted run
 finishes rather than starting again or, worse, reporting success over a gap.
 """
 
+from pathlib import Path
+
 import polars as pl
 import pytest
 
@@ -380,3 +382,47 @@ class TestPredictDatastore:
         result = run(alleles=path, lengths=(9,), residues=('W',))
 
         assert result.alleles == ('HLA-A*02:01',)
+
+
+class TestWhereTheChunksGo:
+    """
+    A datastore run's intermediate chunks belong on the datastore's volume.
+
+    The register is on whichever disk was big enough for it, and MixMHCpred's
+    tables are two columns per allele - gigabytes per shard at a hundred-odd
+    alleles. Writing those to $TMPDIR puts the churn on the boot disk instead.
+    """
+
+    def test_nothing_is_left_in_the_system_temp_folder(
+        self, run, datastore_root, monkeypatch, tmp_path,
+    ):
+        sentinel = tmp_path / 'system_temp'
+        sentinel.mkdir()
+        monkeypatch.setenv('TMPDIR', str(sentinel))
+
+        run(lengths=(9,))
+
+        assert list(sentinel.iterdir()) == []
+
+    def test_the_chunks_go_under_the_datastore_tmp(
+        self, run, datastore_root, monkeypatch,
+    ):
+        # Under `tmp/` rather than at the datastore root, because the layout
+        # there belongs to peptide_datastore and a chunk folder beside `raw/`
+        # would read as part of it.
+        # Reached through sys.modules: the package's __init__ rebinds the name
+        # `predict` to the function, so the module is not an attribute of it.
+        import sys
+        predict_module = sys.modules['mixmhcpred_multiprocessor.predict']
+        seen = []
+        real = predict_module.tempfile.TemporaryDirectory
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs.get('dir'))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(predict_module.tempfile, 'TemporaryDirectory', spy)
+        run(lengths=(9,))
+
+        assert seen, "no chunk folder was made"
+        assert all(Path(where) == datastore_root / 'tmp' for where in seen), seen

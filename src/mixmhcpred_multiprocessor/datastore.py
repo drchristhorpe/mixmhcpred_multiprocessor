@@ -265,6 +265,10 @@ def predict_datastore(
             )
         ]
 
+    # Resolved once, and taken out of `settings`, so that passing it explicitly
+    # does not collide with the keyword below on every shard.
+    working_root = settings.pop('working_root', None) or _store(datastore_root).root / 'tmp'
+
     started = time.perf_counter()
     shards: list[ShardResult] = []
     assembled: list[Path] = []
@@ -277,6 +281,14 @@ def predict_datastore(
                 # `staging_raw` are already under `tmp/` - so pointing a store
                 # at the staging directory would nest it twice.
                 output_folder=datastore_root,
+                # Under the datastore's own `tmp/`, not at its root: the layout
+                # belongs to peptide_datastore and a chunk folder appearing
+                # beside `raw/` and `processed_data/` would look like part of
+                # it. Still on the output volume, which is the point - MixMHCpred's
+                # intermediate tables are two columns per allele, so at a
+                # hundred-odd alleles this is gigabytes per shard, and $TMPDIR
+                # on macOS is the boot disk.
+                working_root=working_root,
                 mode=DATASTORE_MODE.name,
                 alleles=[allele.number for allele in outstanding],
                 lengths=(length,),

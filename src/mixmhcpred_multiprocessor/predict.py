@@ -277,7 +277,13 @@ def predict(
     # Chunks live only for the run, and so do MixMHCpred's own output files:
     # the peptide parquet is the input of record, and a half-written chunk
     # folder left behind would be a trap for the next run.
-    with tempfile.TemporaryDirectory(prefix='mixmhcpred_chunks_') as working_folder:
+    # Made inside `chunk_root` - the output volume by default - rather than
+    # $TMPDIR, so the churn lands on the disk that was sized for the job. A
+    # SIGKILL still leaves the folder behind; it is named for what made it so
+    # the orphan is identifiable.
+    with tempfile.TemporaryDirectory(
+        prefix='mixmhcpred_chunks_', dir=config.chunk_root,
+    ) as working_folder:
         working_folder = Path(working_folder)
         chunks_by_file, chunk_size = _chunk_peptide_files(
             config, source, planned, working_folder / 'chunks'

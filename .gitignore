@@ -19,3 +19,6 @@ data/
 # Pointing a shared file at someone else's external volume would send another
 # machine's run somewhere that does not exist, or worse, somewhere that does.
 local_config.json
+
+# macOS Finder metadata, created by browsing the folders.
+.DS_Store
